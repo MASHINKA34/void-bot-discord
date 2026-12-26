@@ -4,12 +4,25 @@ import asyncio
 import logging
 import time
 
+import aiohttp
 import disnake
 from disnake.ext import commands, tasks
 
 from bot.bunker.cleanup import IDLE_SECONDS, IdleChannels, human_message
-from bot.bunker.presentation import guide, player_page, private_card, roster
-from bot.bunker.session import GameSession, JoinResult
+from bot.bunker.presentation import (
+    GOLD,
+    RED,
+    final_card,
+    guide,
+    phase_card,
+    player_page,
+    private_card,
+    roster,
+    start_card,
+    trait_label,
+    vote_result,
+)
+from bot.bunker.session import CLOSE_DELAY, MAX_SESSIONS, MIN_PLAYERS, GameSession, JoinResult
 from bot.bunker.story import random_scenario
 from bot.bunker.views import LOBBY_BUTTONS, RevealView, VotingView, host_panel, lobby_buttons
 from bot.client import VoidBot
@@ -17,17 +30,14 @@ from bot.diagnostics import log_interaction
 
 logger = logging.getLogger(__name__)
 
-
-def _box(title: str, rows: list[str]) -> str:
-    body = "\n".join(f"║{row}" for row in rows)
-    return f">>> ╔═══════════╗\n║{title}\n╠═══════════╣\n{body}\n╚═══════════╝"
+NETWORK_ERRORS = (disnake.HTTPException, aiohttp.ClientError, OSError)
 
 
 class Bunker(commands.Cog):
     def __init__(self, bot: VoidBot) -> None:
         self.bot = bot
         self._sessions: dict[int, GameSession] = {}
-        self._starting: set[int] = set()
+        self._starting: set[tuple[int, int]] = set()
         self.idle = IdleChannels(bot.settings.storage_path.with_suffix(".bunker.json"))
 
     @commands.Cog.listener()
@@ -64,9 +74,16 @@ class Bunker(commands.Cog):
             )
 
     async def _forget(self, guild_id: int, channel_id: int) -> None:
-        session = self._sessions.get(guild_id)
-        if session is not None and session.channel.id == channel_id:
-            self._sessions.pop(guild_id)
+        session = self._sessions.get(channel_id)
+        if session is not None and session.guild_id == guild_id:
+            session.ending = True
+            self._sessions.pop(channel_id)
+            logger.info(
+                "Released bunker guild=%d channel=%d number=%d",
+                guild_id,
+                channel_id,
+                session.number,
+            )
         await self.idle.forget(channel_id)
 
     @tasks.loop(minutes=1)
@@ -111,13 +128,9 @@ class Bunker(commands.Cog):
     async def on_guild_channel_delete(self, channel: disnake.abc.GuildChannel) -> None:
         await self._forget(channel.guild.id, channel.id)
 
-    @commands.slash_command(name="start-game", description="Начать игру «Бункер»")
+    @commands.slash_command(name="start-game", description="Создать лобби для игры «Бункер»")
     @commands.guild_only()
     async def start_game(self, inter: disnake.ApplicationCommandInteraction) -> None:
-        if inter.guild_id in self._sessions or inter.guild_id in self._starting:
-            await inter.response.send_message("Игра уже идёт", ephemeral=True)
-            return
-
         guild = inter.guild
         assert guild is not None
 
@@ -128,25 +141,52 @@ class Bunker(commands.Cog):
             )
             return
 
-        self._starting.add(guild.id)
+        # Reserve a room before the first await so concurrent requests cannot take the same one.
+        used = {s.number for s in self._sessions.values() if s.guild_id == guild.id}
+        used.update(number for gid, number in self._starting if gid == guild.id)
+        number = next((n for n in range(1, MAX_SESSIONS + 1) if n not in used), None)
+        if number is None:
+            logger.info(
+                "Bunker limit reached request_id=%d guild=%d limit=%d",
+                inter.id,
+                guild.id,
+                MAX_SESSIONS,
+            )
+            await inter.response.send_message(
+                f"На сервере заняты все {MAX_SESSIONS} бункеров. Дождись закрытия одного из каналов.",
+                ephemeral=True,
+            )
+            return
+        self._starting.add((guild.id, number))
         try:
-            await self._create_game(inter, guild)
+            await self._create_game(inter, guild, number)
+        except Exception:
+            logger.exception(
+                "Could not create or confirm bunker request_id=%d guild=%d number=%d",
+                inter.id,
+                guild.id,
+                number,
+            )
+            raise
         finally:
-            self._starting.discard(guild.id)
+            self._starting.discard((guild.id, number))
 
     async def _create_game(
         self,
         inter: disnake.ApplicationCommandInteraction,
         guild: disnake.Guild,
+        number: int,
     ) -> None:
         await inter.response.defer()
         category = (
             inter.channel.category if isinstance(inter.channel, disnake.TextChannel) else None
         )
         started = time.monotonic()
-        logger.info("Creating bunker channel request_id=%d guild=%d", inter.id, guild.id)
+        logger.info(
+            "Creating bunker channel request_id=%d guild=%d number=%d", inter.id, guild.id, number
+        )
         channel = await guild.create_text_channel(
-            self.bot.settings.bunker_channel_name,
+            f"{self.bot.settings.bunker_channel_name[:98]}-{number}",
             category=category,
             reason=f"Игра «Бункер», запустил {inter.user}",
         )
@@ -158,7 +198,7 @@ class Bunker(commands.Cog):
             (time.monotonic() - started) * 1000,
         )
         await self.idle.register(guild.id, channel.id, inter.application_id, inter.id)
-        session = GameSession(guild.id, channel, inter.user.id)
+        session = GameSession(guild.id, channel, inter.user.id, number)
         settings = self.bot.settings
         scenario, file = random_scenario().to_message()
         session.intro = [
@@ -172,8 +212,8 @@ class Bunker(commands.Cog):
             components=lobby_buttons(False),
             allowed_mentions=disnake.AllowedMentions.none(),
         )
-        session.lobby_state = (0, 0, False)
-        self._sessions[guild.id] = session
+        session.lobby_state = (0, 0, 0, False)
+        self._sessions[channel.id] = session
         logger.info(
             "Bunker invitation sent request_id=%d channel=%d message=%d image=%s elapsed_ms=%.0f",
             inter.id,
@@ -183,8 +223,8 @@ class Bunker(commands.Cog):
             (time.monotonic() - started) * 1000,
         )
         await inter.edit_original_response(
-            f"Бункер открыт в {channel.mention}. Нажмите **«Присоединиться к игре»** под историей. "
-            "Создателю доступна **«Панель ведущего»**."
+            f"Бункер №{number} открыт в {channel.mention}. Нажми **«Присоединиться к игре»** под историей. "
+            f"Когда соберутся хотя бы {MIN_PLAYERS} игрока, ведущий сможет начать игру."
         )
 
     @commands.Cog.listener()
@@ -201,11 +241,10 @@ class Bunker(commands.Cog):
         log_interaction(inter, custom_id, result)
 
     async def _handle_button(self, inter: disnake.MessageInteraction, custom_id: str) -> str:
-        session = self._sessions.get(inter.guild_id)
+        session = self._sessions.get(inter.channel_id)
         if (
             session is None
-            or session.ending
-            or session.channel.id != inter.channel_id
+            or session.guild_id != inter.guild_id
             or session.invitation is None
             or (custom_id in LOBBY_BUTTONS and session.invitation.id != inter.message.id)
         ):
@@ -216,6 +255,11 @@ class Bunker(commands.Cog):
             return "expired"
 
         _, action, *params = custom_id.split(":")
+        if session.ending and action not in {"card", "players", "page", "dossier"}:
+            await inter.response.send_message(
+                "Игра завершена. Канал скоро удалится.", ephemeral=True
+            )
+            return "finished"
         if action == "join":
             return await self._join(inter, session)
         if action in ("card", "dossier"):
@@ -248,38 +292,104 @@ class Bunker(commands.Cog):
             )
             return "not_host"
         if action == "panel":
-            await inter.response.send_message(**host_panel(), ephemeral=True)
+            await inter.response.send_message(**host_panel(session), ephemeral=True)
             return "host_panel"
-        if session.voting_active or session.reveal_round_active:
+        if session.busy or session.voting_active or session.reveal_round_active:
             await inter.response.send_message("Дождись завершения текущего этапа.", ephemeral=True)
             return "busy"
-        if action == "round":
-            if not session.alive_players:
-                await inter.response.send_message("Сначала дождись игроков.", ephemeral=True)
-                return "no_players"
-            await self.open_round(inter, session)
-        elif action == "vote":
-            if len(session.alive_players) < 2:
+
+        # Claim the stage before acknowledging the click, including clicks from older panels.
+        session.busy = True
+        try:
+            if session.won:
+                # Only reachable when the previous winner announcement failed.
+                await inter.response.defer(with_message=False)
+                await self.end_game(inter, session)
+                return "victory_republished"
+            if action == "start":
+                return await self._begin(inter, session)
+            if action in ("round", "vote") and not session.seats:
                 await inter.response.send_message(
-                    "Для голосования нужно минимум два живых игрока.", ephemeral=True
+                    "Сначала нажми «Начать игру» в панели ведущего.", ephemeral=True
                 )
-                return "too_few_players"
-            await self.voting(inter, session)
-        elif action == "end":
-            session.end_confirmation = inter.message.id
-            await inter.response.edit_message(**host_panel(confirm=True))
-            return "confirmation_requested"
-        elif action == "cancel":
-            session.end_confirmation = None
-            await inter.response.edit_message(**host_panel())
-            return "cancelled"
-        elif action == "confirm" and session.end_confirmation == inter.message.id:
-            session.end_confirmation = None
-            await self.end_game(inter, session)
-        else:
-            await inter.response.send_message("Открой панель заново.", ephemeral=True)
-            return "expired"
-        return "completed"
+                return "not_started"
+            if action == "round":
+                await self.open_round(inter, session)
+            elif action == "vote":
+                await self.voting(inter, session)
+            elif action == "end":
+                session.end_confirmation = inter.message.id
+                await inter.response.edit_message(**host_panel(session, confirm=True))
+                return "confirmation_requested"
+            elif action == "cancel":
+                session.end_confirmation = None
+                await inter.response.edit_message(**host_panel(session))
+                return "confirmation_dismissed"
+            elif action == "confirm" and session.end_confirmation == inter.message.id:
+                session.end_confirmation = None
+                await inter.response.edit_message(
+                    embed=disnake.Embed(title="Игра отменена", color=RED), components=[]
+                )
+                await self.end_game(inter, session)
+                return "cancelled"
+            else:
+                await inter.response.send_message("Открой панель заново.", ephemeral=True)
+                return "expired"
+            return "completed"
+        finally:
+            session.busy = False
+
+    async def _begin(self, inter: disnake.MessageInteraction, session: GameSession) -> str:
+        if session.seats:
+            await inter.response.edit_message(**host_panel(session))
+            return "already_started"
+        count = len(session.players)
+        if count < MIN_PLAYERS:
+            await inter.response.send_message(
+                f"Для старта нужны минимум {MIN_PLAYERS} игрока. Сейчас в лобби {count}.",
+                ephemeral=True,
+            )
+            return "too_few_players"
+
+        started = time.monotonic()
+        session.begin()
+        logger.info(
+            "Starting bunker request_id=%d channel=%d players=%d seats=%d",
+            inter.id,
+            session.channel.id,
+            count,
+            session.seats,
+        )
+        try:
+            await inter.response.defer(with_message=False)
+            await session.channel.send(embed=start_card(session))
+        except Exception:
+            session.seats = 0
+            logger.exception(
+                "Game start failed, reopening lobby request_id=%d channel=%d",
+                inter.id,
+                session.channel.id,
+            )
+            await self._update_lobby(session, inter.id)
+            if inter.response.is_done():
+                await inter.edit_original_response(
+                    content="Не удалось объявить старт. Набор открыт. Попробуй ещё раз.",
+                    **host_panel(session),
+                )
+            raise
+        logger.info(
+            "Bunker started request_id=%d channel=%d players=%d seats=%d elapsed_ms=%.0f",
+            inter.id,
+            session.channel.id,
+            count,
+            session.seats,
+            (time.monotonic() - started) * 1000,
+        )
+        await asyncio.gather(
+            self._update_lobby(session, inter.id),
+            inter.edit_original_response(content=None, **host_panel(session)),
+        )
+        return "started"
 
     async def _join(self, inter: disnake.MessageInteraction, session: GameSession) -> str:
         result, player = session.join(inter.user)
@@ -308,14 +418,19 @@ class Bunker(commands.Cog):
         # Serialize edits and collapse bursts of simultaneous joins into one current roster.
         async with session.lobby_lock:
             invitation = session.invitation
-            state = (len(session.players), len(session.alive_players), session.join_closed)
+            state = (
+                len(session.players),
+                len(session.alive_players),
+                session.seats,
+                session.ending,
+            )
             if invitation is None or state == session.lobby_state:
                 return
             started = time.monotonic()
             try:
                 await invitation.edit(
                     embeds=[*session.intro, roster(session)],
-                    components=lobby_buttons(session.join_closed),
+                    components=lobby_buttons(session.join_closed, ending=session.ending),
                     allowed_mentions=disnake.AllowedMentions.none(),
                 )
             except Exception:
@@ -329,7 +444,7 @@ class Bunker(commands.Cog):
             else:
                 session.lobby_state = state
                 logger.info(
-                    "Lobby updated request_id=%d message=%d total=%d alive=%d closed=%s elapsed_ms=%.0f",
+                    "Lobby updated request_id=%d message=%d total=%d alive=%d seats=%d ending=%s elapsed_ms=%.0f",
                     request_id,
                     invitation.id,
                     *state,
@@ -342,8 +457,6 @@ class Bunker(commands.Cog):
         session: GameSession,
         view_type: type[RevealView] | type[VotingView],
         duration: int,
-        confirmation: str,
-        prompt: str,
     ) -> disnake.Message:
         started = time.monotonic()
         logger.info(
@@ -360,16 +473,21 @@ class Bunker(commands.Cog):
             session.start_voting()
         try:
             view = view_type(session, timeout=duration)
-            await inter.response.send_message(confirmation, ephemeral=True)
-            message = await session.channel.send(prompt, view=view)
-        except Exception:
-            logger.exception(
-                "Round could not start, restoring previous entry state request_id=%d", inter.id
+            await inter.response.defer(with_message=False)
+            message = await session.channel.send(
+                embed=phase_card(session, duration, voting=view_type is VotingView), view=view
             )
+        except Exception:
+            logger.exception("Round could not start, keeping roster locked request_id=%d", inter.id)
             if view_type is RevealView:
                 session.finish_reveal_round()
+                session.round_number -= 1
             else:
                 session.finish_voting()
+            if inter.response.is_done():
+                await inter.edit_original_response(
+                    content="Не удалось объявить этап. Попробуй ещё раз.", **host_panel(session)
+                )
             raise
 
         logger.info(
@@ -378,11 +496,9 @@ class Bunker(commands.Cog):
             message.id,
             (time.monotonic() - started) * 1000,
         )
-        # Close entry before the network call. The edit runs alongside the round timer.
-        session.join_closed = True
         started = time.monotonic()
         try:
-            await asyncio.gather(self._update_lobby(session, inter.id), asyncio.sleep(duration))
+            await asyncio.sleep(duration)
         finally:
             view.stop()
         logger.info(
@@ -395,33 +511,61 @@ class Bunker(commands.Cog):
     async def _announce(
         self,
         session: GameSession,
-        title: str,
         rows: list[str],
         request_id: int,
+        *,
+        final: bool = False,
     ) -> None:
         started = time.monotonic()
         logger.info(
-            "Posting results request_id=%d channel=%d rows=%d",
+            "Posting results request_id=%d channel=%d rows=%d final=%s",
             request_id,
             session.channel.id,
             len(rows),
+            final,
         )
-        batch: list[str] = []
+        batches: list[list[str]] = [[]]
+        separator = "  ·  " if final else "\n\n"
         size = 0
         for row in rows:
-            length = len(row.encode("utf-16-le")) // 2 + 2
-            if batch and size + length > 1800:
-                await session.channel.send(
-                    _box(title, batch), allowed_mentions=disnake.AllowedMentions.none()
-                )
-                batch = []
+            length = len(row.encode("utf-16-le")) // 2 + len(separator)
+            if size + length > 3600:
+                batches.append([])
                 size = 0
-            batch.append(row)
+            batches[-1].append(row)
             size += length
-        if batch:
-            await session.channel.send(
-                _box(title, batch), allowed_mentions=disnake.AllowedMentions.none()
-            )
+        for index, batch in enumerate(batches, 1):
+            if final:
+                embed = final_card(session, separator.join(batch))
+            else:
+                embed = disnake.Embed(
+                    title=f"⏳ Время вышло · Раунд {session.round_number}",
+                    description=separator.join(batch),
+                    color=GOLD,
+                )
+                embed.set_footer(text="Бот открыл по одной характеристике за тех, кто не успел")
+            for attempt in (1, 2):
+                try:
+                    await session.channel.send(
+                        embed=embed, allowed_mentions=disnake.AllowedMentions.none()
+                    )
+                    break
+                except (aiohttp.ClientConnectionError, OSError):
+                    if attempt == 2:
+                        logger.exception(
+                            "Results unavailable request_id=%d page=%d attempt=2/2",
+                            request_id,
+                            index,
+                        )
+                        raise
+                    logger.warning(
+                        "Could not post results request_id=%d page=%d attempt=1/2 retry_s=2",
+                        request_id,
+                        index,
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(2)
+            logger.debug("Results sent request_id=%d page=%d/%d", request_id, index, len(batches))
         logger.info(
             "Results posted request_id=%d elapsed_ms=%.0f",
             request_id,
@@ -429,27 +573,21 @@ class Bunker(commands.Cog):
         )
 
     async def open_round(self, inter: disnake.MessageInteraction, session: GameSession) -> None:
-        duration = self.bot.settings.reveal_duration
         message = await self._run_round(
-            inter,
-            session,
-            RevealView,
-            duration,
-            "Раунд открытия начат",
-            f"Откройте одну из своих характеристик.\n"
-            f"На это даётся {duration} секунд, иначе характеристика откроется случайно.",
+            inter, session, RevealView, self.bot.settings.reveal_duration
         )
-
         rows: list[str] = []
         for player in session.finish_reveal_round():
             character = player.reveal_random()
             if character is not None:
                 rows.append(
-                    f"<@{player.id}> · **{character.title.removeprefix('║')}** · {character.value}"
+                    f"<@{player.id}>\n{trait_label(character.title)} · **{character.value}**"
                 )
+        if session.ending:
+            return
         try:
             await message.delete()
-        except (disnake.HTTPException, OSError):
+        except NETWORK_ERRORS:
             logger.warning(
                 "Cannot remove round prompt request_id=%d message=%d",
                 inter.id,
@@ -457,85 +595,103 @@ class Bunker(commands.Cog):
                 exc_info=True,
             )
         if rows:
-            await self._announce(session, "Открыто по таймауту", rows, inter.id)
+            await self._announce(session, rows, inter.id)
 
     async def voting(self, inter: disnake.MessageInteraction, session: GameSession) -> None:
-        duration = self.bot.settings.voting_duration
         message = await self._run_round(
-            inter,
-            session,
-            VotingView,
-            duration,
-            "Голосование начато",
-            f"Начинаем голосование, отведено {duration} секунд.\nКто же не попадёт в бункер?",
+            inter, session, VotingView, self.bot.settings.voting_duration
         )
         loser = session.finish_voting()
-        try:
-            await message.edit(content="Голосование окончено", view=None)
-        except (disnake.HTTPException, OSError):
-            logger.warning(
-                "Cannot remove voting buttons request_id=%d message=%d",
-                inter.id,
-                message.id,
-                exc_info=True,
-            )
-
+        if session.ending:
+            return
         logger.info(
-            "Voting finished request_id=%d channel=%d eliminated=%s alive=%d",
+            "Voting finished request_id=%d channel=%d eliminated=%s alive=%d seats=%d won=%s",
             inter.id,
             session.channel.id,
             loser.id if loser else None,
             len(session.alive_players),
+            session.seats,
+            session.won,
         )
-        if loser is None:
-            await session.channel.send("Никто не проголосовал, никто не исключён")
-        else:
-            await asyncio.gather(
-                session.channel.send(
-                    f"🚪 <@{loser.id}> выбывает. Оставшиеся характеристики можно посмотреть в досье.",
-                    components=[
-                        disnake.ui.Button(
-                            label="Открыть досье",
-                            emoji="📂",
-                            custom_id=f"bunker:dossier:{loser.id}",
-                        )
-                    ],
-                    allowed_mentions=disnake.AllowedMentions.none(),
-                ),
-                self._update_lobby(session, inter.id),
+        buttons = []
+        if loser is not None:
+            buttons.append(
+                disnake.ui.Button(
+                    label="Открыть досье",
+                    emoji="📂",
+                    custom_id=f"bunker:dossier:{loser.id}",
+                )
             )
+        result = vote_result(session, loser)
+        try:
+            try:
+                await message.edit(embed=result, components=buttons)
+            except NETWORK_ERRORS:
+                logger.warning(
+                    "Cannot update voting prompt, publishing result separately request_id=%d message=%d",
+                    inter.id,
+                    message.id,
+                    exc_info=True,
+                )
+                await session.channel.send(embed=result, components=buttons)
+        finally:
+            if session.won:
+                await self.end_game(inter, session)
+            elif loser is not None:
+                await self._update_lobby(session, inter.id)
 
     async def end_game(self, inter: disnake.MessageInteraction, session: GameSession) -> None:
         session.ending = True
-        survivors = [f"🥳 <@{player.id}>" for player in session.alive_players]
+        channel_id = session.channel.id
+        winners = [f"<@{player.id}>" for player in session.alive_players] if session.won else []
         try:
-            await inter.response.edit_message(
-                content="Игра завершена. Закрываю канал через 5 секунд.", components=[]
-            )
-            await self._announce(
-                session, "Игра закончилась! Победили", survivors or ["никто"], inter.id
-            )
+            await self._announce(session, winners, inter.id, final=True)
         except Exception:
             session.ending = False
-            logger.exception("Could not announce winners, keeping game request_id=%d", inter.id)
+            logger.exception(
+                "Cannot post closing notice, keeping channel request_id=%d channel=%d",
+                inter.id,
+                channel_id,
+            )
             raise
-        self._sessions.pop(session.guild_id, None)
         logger.info(
-            "Closing bunker request_id=%d channel=%d delay_s=5", inter.id, session.channel.id
+            "Closing bunker request_id=%d channel=%d winners=%d delay_s=%d",
+            inter.id,
+            channel_id,
+            len(winners),
+            CLOSE_DELAY,
         )
-        await asyncio.sleep(5)
+        # A slow lobby edit must not delay the announced countdown.
+        await asyncio.gather(
+            self._update_lobby(session, inter.id), self._close_after_delay(session, inter.id)
+        )
+
+    async def _close_after_delay(self, session: GameSession, request_id: int) -> None:
+        started = time.monotonic()
+        channel_id = session.channel.id
+        await asyncio.sleep(CLOSE_DELAY)
+        if self._sessions.get(channel_id) is not session:
+            logger.info("Bunker already removed request_id=%d channel=%d", request_id, channel_id)
+            return
         try:
-            await session.channel.delete(reason="Игра «Бункер» завершена")
-        except (disnake.HTTPException, OSError):
+            reason = "Победа в «Бункере»" if session.won else "Игра «Бункер» отменена ведущим"
+            await session.channel.delete(reason=reason)
+        except NETWORK_ERRORS:
             logger.warning(
                 "Cannot close bunker, keeping cleanup timer request_id=%d channel=%d",
-                inter.id,
-                session.channel.id,
+                request_id,
+                channel_id,
                 exc_info=True,
             )
+            self._sessions.pop(channel_id, None)
         else:
-            await self.idle.forget(session.channel.id)
-            logger.info("Bunker closed request_id=%d channel=%d", inter.id, session.channel.id)
+            await self._forget(session.guild_id, channel_id)
+            logger.info(
+                "Bunker closed request_id=%d channel=%d elapsed_ms=%.0f",
+                request_id,
+                channel_id,
+                (time.monotonic() - started) * 1000,
+            )
 
 
 def setup(bot: VoidBot) -> None:

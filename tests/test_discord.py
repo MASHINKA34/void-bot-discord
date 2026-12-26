@@ -285,7 +285,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             bunker = bot.get_cog("Bunker")
             await bunker.on_button_click(click)
             self.assertTrue(click.response.is_done())
-            session = bunker._sessions[42]
+            session = bunker._sessions[30]
             player = session.get(inter.user.id)
             self.assertIsNotNone(player)
             self.assertEqual(channel.send.await_count, 1)
@@ -294,6 +294,20 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(updated["embeds"][1].image.url, post["embeds"][1].image.url)
             self.assertIn("<@10>", updated["embeds"][2].description)
             session.join(SimpleNamespace(id=11, display_name="second"))
+            session.join(SimpleNamespace(id=12, display_name="third"))
+            start = disnake.MessageInteraction(
+                state=bot._connection,
+                data=dict(
+                    body,
+                    id="104",
+                    message=dict(message, id="901", flags=64),
+                    data={"component_type": 2, "custom_id": "bunker:start"},
+                ),
+            )
+            await bunker.on_button_click(start)
+            self.assertTrue(start.response.is_done())
+            self.assertEqual(session.seats, 2)
+            self.assertIn("Игра началась", channel.send.await_args.kwargs["embed"].title)
             session.start_reveal_round()
             view = RevealView(session, timeout=30)
             await self.click(view.children[0], bot, payload, message, "101")
@@ -303,7 +317,7 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             vote = VotingView(session, timeout=30)
             await self.click(vote.children[1], bot, payload, message, "102")
             self.assertEqual(session.finish_voting().id, 11)
-            self.assertEqual(connections.await_count, 6)
+            self.assertEqual(connections.await_count, 8)
 
         self.assertEqual(
             [(method, path) for method, path, _ in requests],
@@ -312,6 +326,8 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
                 ("POST", "/interactions/100/test/callback"),
                 ("PATCH", "/webhooks/1/test/messages/@original"),
                 ("POST", "/interactions/103/test/callback"),
+                ("POST", "/interactions/104/test/callback"),
+                ("PATCH", "/webhooks/1/test/messages/@original"),
                 ("POST", "/interactions/101/test/callback"),
                 ("POST", "/interactions/102/test/callback"),
             ],
@@ -327,12 +343,24 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(
                 character.value, "\n".join(field["value"] for field in personal["fields"])
             )
-        self.assertEqual(requests[4][2]["type"], 4)
-        self.assertEqual(requests[5][2]["data"]["flags"], disnake.MessageFlags.ephemeral.flag)
+        self.assertEqual(requests[4][2]["type"], 6)
+        self.assertEqual(
+            [b["custom_id"] for b in requests[5][2]["components"][0]["components"]],
+            ["bunker:round", "bunker:vote", "bunker:end"],
+        )
+        self.assertEqual(requests[6][2]["type"], 4)
+        public = requests[6][2]["data"]["embeds"][0]
+        self.assertEqual(public["author"]["name"], player.name)
+        self.assertIn("Пол", public["title"])
+        self.assertNotIn("║", str(public))
+        self.assertIn("1 из 10", public["footer"]["text"])
+        self.assertEqual(requests[7][2]["data"]["flags"], disnake.MessageFlags.ephemeral.flag)
 
     async def click(self, button, bot, payload, message, number):
         data = {"component_type": 2, "custom_id": button.custom_id}
-        body = dict(payload, type=3, id=number, data=data, message=message)
+        body = dict(
+            payload, type=3, id=number, data=data, message=message, channel={"id": "30", "type": 0}
+        )
         inter = disnake.MessageInteraction(state=bot._connection, data=body)
         await button.callback(inter)
         self.assertTrue(inter.response.is_done())

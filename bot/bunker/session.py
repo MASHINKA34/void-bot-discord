@@ -8,6 +8,10 @@ import disnake
 
 from bot.bunker.player import Player
 
+MIN_PLAYERS = 3
+MAX_SESSIONS = 5
+CLOSE_DELAY = 30
+
 
 class JoinResult(Enum):
     JOINED = auto()
@@ -24,17 +28,22 @@ class VoteResult(Enum):
 
 
 class GameSession:
-    def __init__(self, guild_id: int, channel: disnake.TextChannel, host_id: int) -> None:
+    def __init__(
+        self, guild_id: int, channel: disnake.TextChannel, host_id: int, number: int = 1
+    ) -> None:
         self.guild_id = guild_id
         self.channel = channel
         self.host_id = host_id
+        self.number = number
         self.invitation: disnake.Message | None = None
         self.intro: list[disnake.Embed] = []
         self.lobby_lock = asyncio.Lock()
-        self.lobby_state: tuple[int, int, bool] | None = None
+        self.lobby_state: tuple[int, int, int, bool] | None = None
         self.end_confirmation: int | None = None
         self.ending = False
-        self.join_closed = False
+        self.busy = False
+        self.seats = 0
+        self.round_number = 0
         self.players: dict[int, Player] = {}
         self.reveal_round_active = False
         self.voting_active = False
@@ -46,6 +55,20 @@ class GameSession:
     @property
     def alive_players(self) -> list[Player]:
         return [player for player in self.players.values() if player.alive]
+
+    @property
+    def join_closed(self) -> bool:
+        return self.seats > 0 or self.ending
+
+    @property
+    def won(self) -> bool:
+        return self.seats > 0 and len(self.alive_players) == self.seats
+
+    def begin(self) -> None:
+        if self.join_closed or len(self.players) < MIN_PLAYERS:
+            raise ValueError("Cannot start the game with this roster")
+        self.seats = (len(self.players) + 1) // 2
+        self.end_confirmation = None
 
     def get(self, user_id: int) -> Player | None:
         return self.players.get(user_id)
@@ -61,6 +84,8 @@ class GameSession:
         return JoinResult.JOINED, player
 
     def start_reveal_round(self) -> None:
+        self._check_next_phase()
+        self.round_number += 1
         self.reveal_round_active = True
         self._revealed_this_round.clear()
 
@@ -76,7 +101,18 @@ class GameSession:
     def has_revealed_this_round(self, player: Player) -> bool:
         return player.id in self._revealed_this_round
 
+    def _check_next_phase(self) -> None:
+        if (
+            not self.seats
+            or self.won
+            or self.ending
+            or self.reveal_round_active
+            or self.voting_active
+        ):
+            raise ValueError("The game cannot enter another phase")
+
     def start_voting(self) -> None:
+        self._check_next_phase()
         self.voting_active = True
         self.vote_number += 1
         self._voted.clear()

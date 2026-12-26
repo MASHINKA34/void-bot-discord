@@ -6,7 +6,8 @@ from typing import Any
 import disnake
 
 from bot.bunker.character import CHARACTER_POOL
-from bot.bunker.session import GameSession, VoteResult
+from bot.bunker.presentation import GOLD, RED, TEAL, reveal_card, trait_label
+from bot.bunker.session import CLOSE_DELAY, MIN_PLAYERS, GameSession, VoteResult
 from bot.diagnostics import log_interaction
 
 JOIN_BUTTON_ID = "bunker:join"
@@ -18,12 +19,12 @@ def join_button(*, closed: bool = False) -> disnake.ui.Button:
         custom_id=JOIN_BUTTON_ID,
         label="Набор закрыт" if closed else "Присоединиться к игре",
         emoji="🔒" if closed else "🚪",
-        style=disnake.ButtonStyle.secondary if closed else disnake.ButtonStyle.success,
+        style=disnake.ButtonStyle.danger if closed else disnake.ButtonStyle.success,
         disabled=closed,
     )
 
 
-def lobby_buttons(closed: bool) -> list[list[disnake.ui.Button]]:
+def lobby_buttons(closed: bool, *, ending: bool = False) -> list[list[disnake.ui.Button]]:
     return [
         [
             join_button(closed=closed),
@@ -36,27 +37,37 @@ def lobby_buttons(closed: bool) -> list[list[disnake.ui.Button]]:
                 label="Панель ведущего",
                 emoji="🔑",
                 style=disnake.ButtonStyle.primary,
+                disabled=ending,
             ),
         ],
     ]
 
 
-def host_panel(*, confirm: bool = False) -> dict:
+def host_panel(session: GameSession, *, confirm: bool = False) -> dict:
     if confirm:
         return {
-            "content": "Завершить игру? Через 5 секунд канал удалится со всей перепиской.",
+            "embed": disnake.Embed(
+                title="🛑 Отменить игру?",
+                description=(
+                    "Победителей не будет. Канал со всей перепиской удалится "
+                    f"через **{CLOSE_DELAY} секунд**."
+                ),
+                color=RED,
+            ),
             "components": [
                 disnake.ui.Button(
                     custom_id="bunker:confirm",
-                    label="Да, завершить и удалить канал",
+                    label="Да, отменить игру",
                     style=disnake.ButtonStyle.danger,
                 ),
-                disnake.ui.Button(custom_id="bunker:cancel", label="Отмена"),
+                disnake.ui.Button(custom_id="bunker:cancel", label="Вернуться"),
             ],
         }
-    return {
-        "content": "**🔑 Панель ведущего**\nВыбери следующий этап, когда все будут готовы.",
-        "components": [
+    if session.seats:
+        description = (
+            f"Мест в бункере **{session.seats}**. Выбери следующий этап, когда все будут готовы."
+        )
+        controls = [
             disnake.ui.Button(
                 custom_id="bunker:round",
                 label="Открыть раунд",
@@ -69,12 +80,34 @@ def host_panel(*, confirm: bool = False) -> dict:
                 emoji="🗳️",
                 style=disnake.ButtonStyle.primary,
             ),
+        ]
+    else:
+        description = (
+            f"Для старта нужны минимум **{MIN_PLAYERS} игрока**. "
+            "Начни игру, когда все присоединятся. Это закроет набор."
+        )
+        controls = [
             disnake.ui.Button(
-                custom_id="bunker:end",
-                label="Завершить игру",
-                style=disnake.ButtonStyle.danger,
-            ),
-        ],
+                custom_id="bunker:start",
+                label="Начать игру",
+                emoji="▶️",
+                style=disnake.ButtonStyle.success,
+            )
+        ]
+    controls.append(
+        disnake.ui.Button(
+            custom_id="bunker:end",
+            label="Отменить игру",
+            style=disnake.ButtonStyle.danger,
+        )
+    )
+    return {
+        "embed": disnake.Embed(
+            title=f"🔑 Панель ведущего · Бункер №{session.number}",
+            description=description,
+            color=TEAL if session.seats else GOLD,
+        ),
+        "components": controls,
     }
 
 
@@ -88,14 +121,21 @@ _VOTE_MESSAGES = {
 Callback = Callable[[disnake.MessageInteraction], Coroutine[Any, Any, None]]
 
 
-def _frame(text: str) -> str:
-    return f">>> ╔══════════╗\n║{text}\n╚══════════╝"
-
-
 class _GameView(disnake.ui.View):
+    session: GameSession
+
     def _add_button(self, button: disnake.ui.Button, callback: Callback) -> None:
         async def handle(inter: disnake.MessageInteraction) -> None:
             log_interaction(inter, type(self).__name__, "received")
+            if (
+                self.session.ending
+                or not self.session.seats
+                or inter.channel_id != self.session.channel.id
+                or inter.guild_id != self.session.guild_id
+            ):
+                await inter.response.send_message("Этот этап недоступен.", ephemeral=True)
+                log_interaction(inter, type(self).__name__, "inactive")
+                return
             await callback(inter)
             log_interaction(inter, type(self).__name__, "completed")
 
@@ -114,7 +154,7 @@ class RevealView(_GameView):
         self.session = session
         for title in CHARACTER_POOL:
             button = disnake.ui.Button(
-                label=title.removeprefix("║"),
+                label=trait_label(title),
                 style=disnake.ButtonStyle.success,
             )
             self._add_button(button, self._make_callback(title))
@@ -126,7 +166,9 @@ class RevealView(_GameView):
                 return
             player = self.session.get(interaction.user.id)
             if player is None or not player.alive:
-                await interaction.response.send_message("__**Вы не в игре**__", ephemeral=True)
+                await interaction.response.send_message(
+                    "Ты не в игре или уже выбыл.", ephemeral=True
+                )
                 return
             if self.session.has_revealed_this_round(player):
                 await interaction.response.send_message(
@@ -137,14 +179,19 @@ class RevealView(_GameView):
             character = player.reveal(title)
             if character is None:
                 await interaction.response.send_message(
-                    _frame(f"***{player.name}*** ══➧ {title} __**уже открыто**__"),
+                    embed=disnake.Embed(
+                        title=trait_label(title),
+                        description="Характеристика уже открыта. Выбери другую.",
+                        color=GOLD,
+                    ),
                     ephemeral=True,
                 )
                 return
 
             self.session.mark_revealed(player)
             await interaction.response.send_message(
-                _frame(f"***{player.name}*** ══➧ {character.title}: __**{character.value}**__")
+                embed=reveal_card(player, character, self.session.round_number),
+                allowed_mentions=disnake.AllowedMentions.none(),
             )
 
         return callback

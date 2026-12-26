@@ -122,9 +122,9 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_removal_and_other_guild_session_are_safe(self):
         current = GameSession(1, SimpleNamespace(id=21), 77)
-        self.bunker._sessions[1] = current
+        self.bunker._sessions[21] = current
         await self.bunker.on_guild_channel_delete(self.channel)
-        self.assertIs(self.bunker._sessions[1], current)
+        self.assertIs(self.bunker._sessions[21], current)
         self.assertFalse(Bunker(self.bot).idle.entries)
         await self.scan()
         self.channel.delete.assert_not_awaited()
