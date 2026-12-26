@@ -7,6 +7,7 @@ import disnake
 
 from bot.bunker.character import CHARACTER_POOL
 from bot.bunker.session import GameSession, VoteResult
+from bot.diagnostics import log_interaction
 
 _VOTE_MESSAGES = {
     VoteResult.NOT_IN_GAME: "Вы не в игре или выбыли",
@@ -22,7 +23,23 @@ def _frame(text: str) -> str:
     return f">>> ╔══════════╗\n║{text}\n╚══════════╝"
 
 
-class RevealView(disnake.ui.View):
+class _GameView(disnake.ui.View):
+    def _add_button(self, button: disnake.ui.Button, callback: Callback) -> None:
+        async def handle(inter: disnake.MessageInteraction) -> None:
+            log_interaction(inter, type(self).__name__, "received")
+            await callback(inter)
+            log_interaction(inter, type(self).__name__, "completed")
+
+        button.callback = handle
+        self.add_item(button)
+
+    async def on_error(
+        self, error: Exception, item: disnake.ui.Item, interaction: disnake.MessageInteraction
+    ) -> None:
+        log_interaction(interaction, type(self).__name__, "failed", error)
+
+
+class RevealView(_GameView):
     def __init__(self, session: GameSession, timeout: float) -> None:
         super().__init__(timeout=timeout)
         self.session = session
@@ -31,8 +48,7 @@ class RevealView(disnake.ui.View):
                 label=title.removeprefix("║"),
                 style=disnake.ButtonStyle.success,
             )
-            button.callback = self._make_callback(title)
-            self.add_item(button)
+            self._add_button(button, self._make_callback(title))
 
     def _make_callback(self, title: str) -> Callback:
         async def callback(interaction: disnake.MessageInteraction) -> None:
@@ -64,7 +80,7 @@ class RevealView(disnake.ui.View):
         return callback
 
 
-class VotingView(disnake.ui.View):
+class VotingView(_GameView):
     def __init__(self, session: GameSession, timeout: float) -> None:
         super().__init__(timeout=timeout)
         self.session = session
@@ -73,8 +89,7 @@ class VotingView(disnake.ui.View):
                 label=player.name[:80],
                 style=disnake.ButtonStyle.secondary,
             )
-            button.callback = self._make_callback(player.id)
-            self.add_item(button)
+            self._add_button(button, self._make_callback(player.id))
 
     def _make_callback(self, target_id: int) -> Callback:
         async def callback(interaction: disnake.MessageInteraction) -> None:

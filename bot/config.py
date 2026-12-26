@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import logging
 import os
-from dataclasses import dataclass
+import sys
+import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -10,6 +14,7 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = PACKAGE_DIR.parent
 DATA_DIR = PACKAGE_DIR / "data"
 IMAGES_DIR = DATA_DIR / "images"
+logger = logging.getLogger(__name__)
 
 
 class ConfigError(RuntimeError):
@@ -47,9 +52,55 @@ def _get_positive_int(name: str, default: int) -> int:
     return value
 
 
+def _windows_proxy() -> str:
+    if sys.platform != "win32":
+        return ""
+    # getproxies() can omit the Windows registry if only NO_PROXY is set.
+    if any(
+        urllib.request.proxy_bypass_registry(host) for host in ("discord.com", "gateway.discord.gg")
+    ):
+        logger.info("Windows excludes Discord from proxy use")
+        return ""
+    return urllib.request.getproxies_registry().get("https", "")
+
+
+def _discord_proxy() -> str | None:
+    value = _get_str("DISCORD_PROXY", "auto") or "auto"
+    if value.lower() == "off":
+        logger.info("Direct Discord connection requested")
+        return None
+    automatic = value.lower() == "auto"
+    if automatic:
+        value = _windows_proxy()
+        if not value:
+            logger.info("No Windows proxy for Discord, using a direct connection")
+            return None
+    try:
+        proxy = urlsplit(value)
+        port = proxy.port
+    except ValueError as exc:
+        raise ConfigError("Некорректный адрес прокси Discord") from exc
+    if (
+        proxy.scheme != "http"
+        or not proxy.hostname
+        or not port
+        or proxy.path not in ("", "/")
+        or proxy.query
+        or proxy.fragment
+    ):
+        raise ConfigError("Для DISCORD_PROXY укажите auto, off или http://хост:порт")
+    logger.info(
+        "Discord HTTP proxy source=%s host=%s port=%d",
+        "Windows" if automatic else "DISCORD_PROXY",
+        proxy.hostname,
+        port,
+    )
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
-    token: str
+    token: str = field(repr=False)
     command_prefix: str
     test_guilds: list[int] | None
     welcome_channel_id: int | None
@@ -58,6 +109,7 @@ class Settings:
     reveal_duration: int
     voting_duration: int
     storage_path: Path
+    discord_proxy: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -81,4 +133,5 @@ class Settings:
             reveal_duration=_get_positive_int("REVEAL_DURATION", 30),
             voting_duration=_get_positive_int("VOTING_DURATION", 30),
             storage_path=Path(_get_str("STORAGE_PATH") or PROJECT_DIR / "storage" / "guilds.json"),
+            discord_proxy=_discord_proxy(),
         )
