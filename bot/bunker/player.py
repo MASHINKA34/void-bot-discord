@@ -56,7 +56,7 @@ class Player:
         return character
 
     def card(self, full: bool = False) -> str:
-        if not self.alive:
+        if not self.alive and not full:
             return f"{self.name} — __**мёртв**__"
         rows = [str(c) for c in self.characters.values() if full or c.revealed]
         return "\n".join([self.name, *rows])

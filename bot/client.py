@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import pkgutil
 import time
 
+import aiohttp
 import disnake
-from aiohttp_socks import ProxyConnector
+from aiohttp_socks import ProxyConnectionError, ProxyConnector, ProxyError, ProxyTimeoutError
 from disnake.ext import commands
 
 from bot.config import Settings
@@ -15,6 +17,51 @@ from bot.storage import GuildConfig, GuildConfigStore
 logger = logging.getLogger(__name__)
 
 COGS_PACKAGE = "bot.cogs"
+
+
+class DiscordProxyConnector(ProxyConnector):
+    async def connect(self, req, traces, timeout):
+        # Login and gateway discovery run before disnake's websocket reconnect loop.
+        bootstrap = req.method == "GET" and req.url.path.endswith(("/users/@me", "/gateway/bot"))
+        attempt = 0
+        started = time.monotonic()
+        while True:
+            attempt += 1
+            try:
+                connection = await super().connect(req, traces, timeout)
+            except (ProxyTimeoutError, ProxyConnectionError, ProxyError) as error:
+                if isinstance(error, ProxyError) and error.error_code not in (502, 503, 504):
+                    logger.exception(
+                        "Proxy rejected connection host=%s code=%s", req.host, error.error_code
+                    )
+                    raise
+                if not bootstrap:
+                    # Preserve the cause and let disnake resume its existing gateway session.
+                    logger.warning(
+                        "Temporary proxy failure host=%s elapsed_ms=%.0f",
+                        req.host,
+                        (time.monotonic() - started) * 1000,
+                        exc_info=True,
+                    )
+                    raise aiohttp.ClientConnectionError(str(error)) from error
+                delay = min(2 ** min(attempt, 5), 30)
+                logger.warning(
+                    "Discord bootstrap proxy failure host=%s attempt=%d retry_s=%d",
+                    req.host,
+                    attempt,
+                    delay,
+                    exc_info=True,
+                )
+                await asyncio.sleep(delay)
+            else:
+                if attempt > 1:
+                    logger.info(
+                        "Discord proxy recovered host=%s attempt=%d elapsed_ms=%.0f",
+                        req.host,
+                        attempt,
+                        (time.monotonic() - started) * 1000,
+                    )
+                return connection
 
 
 class VoidBot(commands.Bot):
@@ -29,7 +76,7 @@ class VoidBot(commands.Bot):
         loop = disnake.utils.get_event_loop()
         connector = None
         if settings.discord_proxy:
-            connector = ProxyConnector.from_url(settings.discord_proxy, loop=loop)
+            connector = DiscordProxyConnector.from_url(settings.discord_proxy, loop=loop)
         super().__init__(
             loop=loop,
             connector=connector,

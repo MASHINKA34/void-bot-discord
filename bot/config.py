@@ -110,6 +110,7 @@ class Settings:
     voting_duration: int
     storage_path: Path
     discord_proxy: str | None = field(default=None, repr=False)
+    text_cards: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -134,4 +135,5 @@ class Settings:
             voting_duration=_get_positive_int("VOTING_DURATION", 30),
             storage_path=Path(_get_str("STORAGE_PATH") or PROJECT_DIR / "storage" / "guilds.json"),
             discord_proxy=_discord_proxy(),
+            text_cards=_get_str("BUNKER_CARD_STYLE", "embed").lower() == "text",
         )

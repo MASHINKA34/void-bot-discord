@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import random
 from enum import Enum, auto
 
@@ -11,6 +12,7 @@ from bot.bunker.player import Player
 class JoinResult(Enum):
     JOINED = auto()
     ALREADY_JOINED = auto()
+    CLOSED = auto()
 
 
 class VoteResult(Enum):
@@ -26,9 +28,17 @@ class GameSession:
         self.guild_id = guild_id
         self.channel = channel
         self.host_id = host_id
+        self.invitation: disnake.Message | None = None
+        self.intro: list[disnake.Embed] = []
+        self.lobby_lock = asyncio.Lock()
+        self.lobby_state: tuple[int, int, bool] | None = None
+        self.end_confirmation: int | None = None
+        self.ending = False
+        self.join_closed = False
         self.players: dict[int, Player] = {}
         self.reveal_round_active = False
         self.voting_active = False
+        self.vote_number = 0
         self._revealed_this_round: set[int] = set()
         self._votes: dict[int, int] = {}
         self._voted: set[int] = set()
@@ -40,10 +50,12 @@ class GameSession:
     def get(self, user_id: int) -> Player | None:
         return self.players.get(user_id)
 
-    def join(self, user: disnake.User | disnake.Member) -> tuple[JoinResult, Player]:
+    def join(self, user: disnake.User | disnake.Member) -> tuple[JoinResult, Player | None]:
         existing = self.players.get(user.id)
         if existing is not None:
             return JoinResult.ALREADY_JOINED, existing
+        if self.join_closed or self.reveal_round_active or self.voting_active:
+            return JoinResult.CLOSED, None
         player = Player(user)
         self.players[user.id] = player
         return JoinResult.JOINED, player
@@ -66,12 +78,13 @@ class GameSession:
 
     def start_voting(self) -> None:
         self.voting_active = True
+        self.vote_number += 1
         self._voted.clear()
         self._votes = {player.id: 0 for player in self.alive_players}
 
     def register_vote(self, voter_id: int, target_id: int) -> VoteResult:
         voter = self.players.get(voter_id)
-        if voter is None or not voter.alive:
+        if not self.voting_active or voter is None or not voter.alive:
             return VoteResult.NOT_IN_GAME
         if voter_id in self._voted:
             return VoteResult.ALREADY_VOTED
