@@ -134,6 +134,15 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
             guild=self.guild, state=self.state, data=member_data(user_id, *roles)
         )
 
+    def assert_selections(self, panel, channel_id, role_id):
+        for row, kind, expected in ((0, "channel", channel_id), (1, "role", role_id)):
+            select = panel["components"][row]["components"][0]
+            self.assertEqual(select["custom_id"], f"admin:{kind}")
+            self.assertEqual(
+                select.get("default_values", []),
+                [{"type": kind, "id": expected}] if expected else [],
+            )
+
     async def test_admin_panel_selects_persist_and_old_buttons_still_work_after_reload(self):
         await self.command("admin")
         panel = self.requests[-1][2]["data"]
@@ -143,6 +152,7 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row[0]["type"] for row in rows], [8, 6, 2, 2])
         self.assertTrue(rows[2][1]["disabled"])
         self.assertEqual(rows[1][0]["custom_id"], "admin:role")
+        self.assert_selections(panel, None, None)
         await self.click("channel", 21)
         self.assertEqual(self.store.get(42), GuildConfig(21, 51, False))
         self.assertFalse(self.grants)
@@ -152,6 +162,8 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Выдано **1**", self.requests[-1][2]["content"])
         updates = [body for method, _, body in self.requests if method == "PATCH"]
         self.assertEqual(len(updates), 2)
+        self.assert_selections(updates[0], 21, None)
+        self.assert_selections(updates[1], 21, 51)
         self.assertIn("<#21>", updates[-1]["embeds"][0]["fields"][0]["value"])
         self.assertFalse(updates[-1]["components"][2]["components"][1]["disabled"])
         self.bot.guild_config = GuildConfigStore(self.path, GuildConfig())
@@ -160,6 +172,7 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.guild_config.get(43), GuildConfig())
         await self.click("refresh")
         self.assertEqual(self.requests[-1][2]["type"], 7)
+        self.assert_selections(self.requests[-1][2]["data"], 21, 51)
         await self.click("test")
         self.assertEqual(self.requests[-2][1], "/channels/21/messages")
         self.assertEqual(self.requests[-2][2]["embeds"][0]["description"], "<@10>")
@@ -169,8 +182,36 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.grants), 2)
         await self.click("role_off")
         self.assertEqual(self.bot.guild_config.get(42), GuildConfig(21, None, False))
+        self.assert_selections(self.requests[-2][2], 21, None)
         await self.click("channel_off")
         self.assertEqual(self.bot.guild_config.get(42), GuildConfig())
+        self.assert_selections(self.requests[-2][2], None, None)
+
+    async def test_new_panel_reflects_saved_choices_and_omits_deleted_items(self):
+        await self.store.update(42, welcome_channel_id=20, autorole_id=52, autorole_sync_enabled=True)
+        await self.command("admin")
+        self.assert_selections(self.requests[-1][2]["data"], 20, 52)
+        await self.click("channel", 21)
+        self.assert_selections(self.requests[-2][2], 21, 52)
+        self.guild._remove_channel(self.guild.get_channel(21))
+        self.guild._remove_role(52)
+        await self.click("refresh")
+        self.assert_selections(self.requests[-1][2]["data"], None, None)
+        self.assertFalse(self.grants)
+
+    async def test_hourly_check_grants_roles_without_sending_any_messages(self):
+        await self.store.update(42, welcome_channel_id=21, autorole_sync_enabled=True)
+        with (
+            patch.object(self.bot, "is_ready", return_value=True),
+            patch.object(self.cog.role_checks, "_current_loop", 1),
+            self.assertLogs("bot.autorole", level="INFO") as logs,
+        ):
+            await self.cog.role_checks()
+        self.assertIn("source=hourly", "\n".join(logs.output))
+        self.assertEqual(
+            [(method, path) for method, path, _ in self.requests],
+            [("PUT", "/guilds/42/members/11/roles/51")],
+        )
 
     async def test_manage_guild_alone_cannot_use_either_command_or_old_controls(self):
         for name in ("admin", "welcome"):

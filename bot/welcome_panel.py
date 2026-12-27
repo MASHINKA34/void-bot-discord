@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import logging
+
 import disnake
 
 from bot.autorole import role_issue
 from bot.storage import GuildConfig
+
+logger = logging.getLogger(__name__)
 
 
 def channel_issue(guild: disnake.Guild, channel: object) -> str | None:
@@ -64,6 +68,18 @@ def settings_embed(guild: disnake.Guild, config: GuildConfig) -> disnake.Embed:
 
 
 def admin_panel(guild: disnake.Guild, config: GuildConfig) -> dict:
+    channel = guild.get_channel(config.welcome_channel_id) if config.welcome_channel_id else None
+    # Keep an inherited role selectable until an admin explicitly enables the first scan.
+    role = (
+        guild.get_role(config.autorole_id)
+        if config.autorole_id and config.autorole_sync_enabled
+        else None
+    )
+    logger.debug(
+        "Rendering admin selections guild=%d channel=%s role=%s sync_enabled=%s",
+        guild.id, channel.id if channel else None, role.id if role else None,
+        config.autorole_sync_enabled,
+    )
     # Stable component IDs route clicks on old messages to the cog after a restart.
     return {
         "embed": settings_embed(guild, config),
@@ -74,12 +90,14 @@ def admin_panel(guild: disnake.Guild, config: GuildConfig) -> dict:
                     custom_id="admin:channel",
                     placeholder="Выбрать канал для приветствий",
                     channel_types=[disnake.ChannelType.text, disnake.ChannelType.news],
+                    default_values=[channel] if isinstance(channel, disnake.TextChannel) else None,
                 ),
             ],
             [
                 disnake.ui.RoleSelect(
                     custom_id="admin:role",
                     placeholder="Выбрать роль и проверить участников",
+                    default_values=[role] if role else None,
                 ),
             ],
             [
