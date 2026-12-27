@@ -102,7 +102,7 @@ class Greetings(commands.Cog):
             color=disnake.Colour.random(),
             timestamp=dt.datetime.now(dt.timezone.utc),
         )
-        embed.set_author(name="Сюда делаем спам атаку обязательно!!!", icon_url=self._random_gif())
+        embed.set_author(name="Приветствуем на сервере", icon_url=self._random_gif())
         embed.set_footer(text="Время прибытия", icon_url=self._random_gif())
         return embed
 
