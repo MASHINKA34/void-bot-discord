@@ -32,7 +32,10 @@ def settings_embed(guild: disnake.Guild, config: GuildConfig) -> disnake.Embed:
     role_error = role_issue(guild, role) if role_id else None
     embed = disnake.Embed(
         title="Настройки сервера",
-        description="Приветствия и роли · Изменения сохраняются сразу.",
+        description=(
+            "Канал и роль сохраняются сразу. Новый текст приветствия "
+            "можно сначала посмотреть и затем сохранить."
+        ),
         color=0xE6A23C if channel_error or role_error else 0x5865F2,
     )
     embed.add_field(
@@ -102,9 +105,14 @@ def admin_panel(guild: disnake.Guild, config: GuildConfig) -> dict:
             ],
             [
                 disnake.ui.Button(
-                    custom_id="admin:test", label="Тест приветствия",
-                    style=disnake.ButtonStyle.primary, disabled=config.welcome_channel_id is None,
+                    custom_id="admin:edit", label="Изменить текст", emoji="✏️",
+                    style=disnake.ButtonStyle.primary,
                 ),
+                disnake.ui.Button(
+                    custom_id="admin:preview", label="Предпросмотр", emoji="👁️",
+                ),
+            ],
+            [
                 disnake.ui.Button(
                     custom_id="admin:scan", label="Проверить участников",
                     style=disnake.ButtonStyle.success,

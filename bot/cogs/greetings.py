@@ -13,6 +13,13 @@ from bot.autorole import NETWORK_ERRORS, Autoroles, role_issue
 from bot.client import VoidBot
 from bot.config import DATA_DIR
 from bot.diagnostics import log_interaction
+from bot.welcome_editor import (
+    DESCRIPTION_LIMIT,
+    FORM_PREFIX,
+    PREVIEW_PREFIX,
+    WelcomeEditor,
+    render_text,
+)
 from bot.welcome_panel import admin_panel, channel_issue, settings_embed
 
 logger = logging.getLogger(__name__)
@@ -39,6 +46,7 @@ class Greetings(commands.Cog):
         self.bot = bot
         self.gifs = _load_gifs()
         self.roles = Autoroles(bot.guild_config)
+        self.editor = WelcomeEditor(bot.guild_config, self._build_embed, self._announce)
 
     async def cog_load(self) -> None:
         if self.bot.is_ready():
@@ -95,10 +103,18 @@ class Greetings(commands.Cog):
     def _random_gif(self) -> str | None:
         return random.choice(self.gifs) if self.gifs else None
 
-    def _build_embed(self, member: disnake.Member) -> disnake.Embed:
+    def _build_embed(self, member: disnake.Member, template: str) -> disnake.Embed:
+        description = render_text(template, member)
+        if len(description) > DESCRIPTION_LIMIT:
+            # A future member's display name can be longer than the preview author's.
+            logger.warning(
+                "Trimming expanded welcome guild=%d user=%d length=%d limit=%d",
+                member.guild.id, member.id, len(description), DESCRIPTION_LIMIT,
+            )
+            description = description[:DESCRIPTION_LIMIT - 1] + "…"
         embed = disnake.Embed(
             title="Новый участник!?",
-            description=member.mention,
+            description=description,
             color=disnake.Colour.random(),
             timestamp=dt.datetime.now(dt.timezone.utc),
         )
@@ -165,9 +181,12 @@ class Greetings(commands.Cog):
         )
         await self.roles.scan(role.guild, request_id, "role_deleted")
 
-    async def _announce(self, member: disnake.Member, request_id: int) -> str:
+    async def _announce(
+        self, member: disnake.Member, request_id: int, example: disnake.Embed | None = None
+    ) -> str:
         guild = member.guild
-        channel_id = self.bot.guild_config.get(guild.id).welcome_channel_id
+        config = self.bot.guild_config.get(guild.id)
+        channel_id = config.welcome_channel_id
         if channel_id is None:
             return "Сначала выберите канал приветствий."
         channel = guild.get_channel(channel_id)
@@ -180,11 +199,14 @@ class Greetings(commands.Cog):
             return issue
         started = time.monotonic()
         logger.debug(
-            "Sending welcome request_id=%d guild=%d channel=%d user=%d",
-            request_id, guild.id, channel_id, member.id,
+            "Sending welcome request_id=%d guild=%d channel=%d user=%d example=%s",
+            request_id, guild.id, channel_id, member.id, example is not None,
         )
         try:
-            await channel.send(embed=self._build_embed(member))
+            await channel.send(
+                embed=example if example is not None else self._build_embed(member, config.welcome_text),
+                allowed_mentions=disnake.AllowedMentions.none(),
+            )
         except NETWORK_ERRORS:
             logger.exception(
                 "Welcome failed request_id=%d guild=%d channel=%d user=%d elapsed_ms=%.0f",
@@ -233,8 +255,11 @@ class Greetings(commands.Cog):
             if action == "refresh":
                 config = self.bot.guild_config.get(inter.guild_id)
                 await inter.response.edit_message(**admin_panel(inter.guild, config))
-            elif action == "test":
-                await self._test_welcome(inter)
+            elif action in ("edit", "preview", "test"):
+                # Previously posted panels still use admin:test.
+                await self.editor.open(inter, edit=action == "edit")
+            elif custom_id.startswith(PREVIEW_PREFIX):
+                await self.editor.click(inter)
             elif action == "scan":
                 await inter.response.defer(with_message=True, ephemeral=True)
                 result = await self.roles.scan(inter.guild, inter.id, "manual")
@@ -247,6 +272,20 @@ class Greetings(commands.Cog):
             log_interaction(inter, custom_id, "failed", error)
             raise
         log_interaction(inter, custom_id, "completed")
+
+    @commands.Cog.listener()
+    async def on_modal_submit(self, inter: disnake.ModalInteraction) -> None:
+        if not inter.custom_id.startswith(FORM_PREFIX):
+            return
+        log_interaction(inter, "admin:welcome_form", "received")
+        try:
+            if not await self._admin_access(inter):
+                return
+            await self.editor.submit(inter)
+        except Exception as error:
+            log_interaction(inter, "admin:welcome_form", "failed", error)
+            raise
+        log_interaction(inter, "admin:welcome_form", "completed")
 
     async def _configure(
         self, inter: disnake.Interaction, action: str, value: int | None = None
@@ -312,11 +351,6 @@ class Greetings(commands.Cog):
         else:
             await inter.edit_original_response(text, allowed_mentions=mentions)
 
-    async def _test_welcome(self, inter: disnake.Interaction) -> None:
-        await inter.response.defer(with_message=True, ephemeral=True)
-        text = await self._announce(inter.author, inter.id)
-        await inter.edit_original_response(text)
-
     @commands.slash_command(
         name="welcome",
         description="Настройка приветствия новичков",
@@ -362,9 +396,9 @@ class Greetings(commands.Cog):
         actions = {"канал": "channel_off", "роль": "role_off", "всё": "all_off"}
         await self._configure(inter, actions[target])
 
-    @welcome.sub_command(name="test", description="Прислать пример приветствия")
+    @welcome.sub_command(name="test", description="Посмотреть приветствие перед отправкой в канал")
     async def welcome_test(self, inter: disnake.ApplicationCommandInteraction) -> None:
-        await self._test_welcome(inter)
+        await self.editor.open(inter)
 
 
 def setup(bot: VoidBot) -> None:

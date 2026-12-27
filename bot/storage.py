@@ -12,6 +12,13 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_WELCOME_TEXT = "{user}"
+MAX_WELCOME_TEXT = 4000
+
+
+class WelcomeTextChanged(Exception):
+    """Another administrator saved a different greeting while the editor was open."""
+
 
 @dataclass(frozen=True, slots=True)
 class GuildConfig:
@@ -19,6 +26,7 @@ class GuildConfig:
     autorole_id: int | None = None
     # A default role copied from .env is not consent to change existing members.
     autorole_sync_enabled: bool = False
+    welcome_text: str = DEFAULT_WELCOME_TEXT
 
 
 class GuildConfigStore:
@@ -45,13 +53,21 @@ class GuildConfigStore:
         return json.dumps(self._as_payload(self._cache), ensure_ascii=False, indent=2)
 
     async def update(
-        self, guild_id: int, *, request_id: int | None = None, **changes: Any
+        self, guild_id: int, *, request_id: int | None = None,
+        expected_welcome_text: str | None = None, **changes: Any
     ) -> GuildConfig:
         async with self._lock:
-            config = replace(self.get(guild_id), **changes)
+            current = self.get(guild_id)
+            if expected_welcome_text is not None and current.welcome_text != expected_welcome_text:
+                logger.warning("Stale welcome draft request_id=%s guild=%d", request_id, guild_id)
+                raise WelcomeTextChanged("Saved greeting changed")
+            config = replace(current, **changes)
+            details = changes.copy()
+            if "welcome_text" in details:
+                details["welcome_text_length"] = len(details.pop("welcome_text"))
             logger.info(
                 "Updating guild settings request_id=%s guild=%d changes=%s",
-                request_id, guild_id, changes,
+                request_id, guild_id, details,
             )
             await self._save({**self._cache, guild_id: config}, request_id)
             return config
@@ -114,10 +130,15 @@ class GuildConfigStore:
             if not isinstance(value, dict):
                 continue
             try:
+                text = value.get("welcome_text", DEFAULT_WELCOME_TEXT)
+                if not isinstance(text, str) or not text.strip() or len(text) > MAX_WELCOME_TEXT:
+                    logger.warning("Invalid welcome text, using default guild=%s", key)
+                    text = DEFAULT_WELCOME_TEXT
                 result[int(key)] = GuildConfig(
                     welcome_channel_id=_as_optional_int(value.get("welcome_channel_id")),
                     autorole_id=_as_optional_int(value.get("autorole_id")),
                     autorole_sync_enabled=value.get("autorole_sync_enabled") is True,
+                    welcome_text=text,
                 )
             except (TypeError, ValueError):
                 logger.warning("Пропущена некорректная запись настроек для %r", key, exc_info=True)

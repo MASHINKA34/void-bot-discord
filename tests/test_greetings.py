@@ -100,13 +100,13 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
             data = self.message
         return web.Response(body=json.dumps(data).encode(), content_type="application/json")
 
-    def payload(self, admin):
+    def payload(self, admin, user_id=10):
         permissions = disnake.Permissions(administrator=admin, manage_guild=True)
         return {
-            "id": str(disnake.utils.time_snowflake(disnake.utils.utcnow())),
+            "id": str(disnake.utils.time_snowflake(disnake.utils.utcnow()) + len(self.requests)),
             "type": 2, "application_id": "1", "version": 1, "locale": "ru", "token": "test",
             "guild_id": "42", "channel": {"id": "20", "type": 0}, "attachment_size_limit": 1024,
-            "member": dict(self.members[1], permissions=str(permissions.value)),
+            "member": dict(member_data(user_id), permissions=str(permissions.value)),
         }
 
     async def command(self, name, *, admin=True, **options):
@@ -116,14 +116,42 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.get_slash_command(name).invoke(inter)
         self.assertTrue(inter.response.is_done())
 
-    async def click(self, action, value=None, *, admin=True):
+    async def click(self, action, value=None, *, admin=True, user_id=10):
         data = {"custom_id": f"admin:{action}", "component_type": 2}
         if value is not None:
             data.update(component_type=6 if action == "role" else 8, values=[str(value)])
-        payload = dict(self.payload(admin), type=3, message=self.message, data=data)
+        message = dict(self.message, flags=64 if action.startswith("welcome:") else 0)
+        payload = dict(self.payload(admin, user_id), type=3, message=message, data=data)
         inter = disnake.MessageInteraction(state=self.state, data=payload)
         await self.cog.on_message_interaction(inter)
         self.assertTrue(inter.response.is_done())
+
+    async def submit(self, form, text, *, admin=True, user_id=10, private=False):
+        data = {
+            "custom_id": form["custom_id"],
+            "components": [{"type": 18, "component": {"type": 4, "custom_id": "text", "value": text}}],
+        }
+        message = dict(self.message, flags=64 if private else 0)
+        payload = dict(self.payload(admin, user_id), type=5, message=message, data=data)
+        inter = disnake.ModalInteraction(state=self.state, data=payload)
+        await self.cog.on_modal_submit(inter)
+        self.assertTrue(inter.response.is_done())
+
+    @property
+    def reply(self):
+        body = self.requests[-1][2]
+        return body.get("data", body)
+
+    @property
+    def preview_actions(self):
+        return {
+            button["custom_id"].split(":")[-1]: button["custom_id"].removeprefix("admin:")
+            for row in self.reply["components"] for button in row["components"]
+        }
+
+    @property
+    def public_messages(self):
+        return [body for method, path, body in self.requests if method == "POST" and path.startswith("/channels/")]
 
     @property
     def grants(self):
@@ -149,8 +177,10 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(panel.get("flags", 0) & 64)
         self.assertEqual(panel["embeds"][0]["title"], "Настройки сервера")
         rows = [row["components"] for row in panel["components"]]
-        self.assertEqual([row[0]["type"] for row in rows], [8, 6, 2, 2])
-        self.assertTrue(rows[2][1]["disabled"])
+        self.assertEqual([row[0]["type"] for row in rows], [8, 6, 2, 2, 2])
+        self.assertEqual([b["custom_id"] for b in rows[2]], ["admin:edit", "admin:preview"])
+        self.assertFalse(rows[2][1]["disabled"])
+        self.assertTrue(rows[3][0]["disabled"])
         self.assertEqual(rows[1][0]["custom_id"], "admin:role")
         self.assert_selections(panel, None, None)
         await self.click("channel", 21)
@@ -165,7 +195,7 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assert_selections(updates[0], 21, None)
         self.assert_selections(updates[1], 21, 51)
         self.assertIn("<#21>", updates[-1]["embeds"][0]["fields"][0]["value"])
-        self.assertFalse(updates[-1]["components"][2]["components"][1]["disabled"])
+        self.assertFalse(updates[-1]["components"][3]["components"][0]["disabled"])
         self.bot.guild_config = GuildConfigStore(self.path, GuildConfig())
         self.cog = Greetings(self.bot)
         self.assertEqual(self.bot.guild_config.get(42), GuildConfig(21, 51, True))
@@ -174,6 +204,9 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[-1][2]["type"], 7)
         self.assert_selections(self.requests[-1][2]["data"], 21, 51)
         await self.click("test")
+        self.assertTrue(self.reply["flags"] & 64)
+        self.assertFalse(self.public_messages)
+        await self.click(self.preview_actions["send"])
         self.assertEqual(self.requests[-2][1], "/channels/21/messages")
         self.assertEqual(self.requests[-2][2]["embeds"][0]["description"], "<@10>")
         self.assertEqual(len(self.grants), 1)
@@ -199,6 +232,165 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
         self.assert_selections(self.requests[-1][2]["data"], None, None)
         self.assertFalse(self.grants)
 
+    async def test_edit_preview_save_and_join_share_the_same_template(self):
+        await self.store.update(42, welcome_channel_id=21, autorole_sync_enabled=True)
+        await self.click("edit")
+        self.assertEqual(self.requests[-1][2]["type"], 9)
+        field = self.reply["components"][0]["component"]
+        self.assertEqual((field["style"], field["value"], field["max_length"]), (2, "{user}", 4000))
+        template = "Добро пожаловать, {user}!\n{name}, ты на **{server}**. Нас {count}."
+        await self.submit(self.reply, template)
+        self.assertEqual(self.requests[-1][2]["type"], 4)
+        self.assertEqual(self.reply["flags"] & 64, 64)
+        preview = self.reply["embeds"][0]
+        self.assertEqual(
+            preview["description"], "Добро пожаловать, <@10>!\nuser10, ты на **Test**. Нас 7."
+        )
+        self.assertEqual(set(self.preview_actions), {"save", "edit", "close"})
+        self.assertEqual(self.store.get(42).welcome_text, "{user}")
+        with self.assertLogs("bot.storage", level="INFO") as logs:
+            await self.click(self.preview_actions["save"])
+        self.assertNotIn("Добро пожаловать", "\n".join(logs.output))
+        self.assertEqual(self.reply["embeds"][0], preview)
+        self.assertEqual(set(self.preview_actions), {"send", "edit", "close"})
+        self.assertFalse(self.public_messages)
+        self.assertFalse(self.grants)
+        reloaded = GuildConfigStore(self.path, GuildConfig())
+        self.assertEqual(reloaded.get(42), GuildConfig(21, 51, True, template))
+        self.assertEqual(reloaded.get(43).welcome_text, "{user}")
+        await self.cog.on_member_join(self.member(17))
+        card = self.public_messages[0]["embeds"][0]
+        self.assertEqual(
+            card["description"], "Добро пожаловать, <@17>!\nuser17, ты на **Test**. Нас 7."
+        )
+        self.assertEqual(card["title"], preview["title"])
+        self.assertEqual(card["author"]["name"], preview["author"]["name"])
+        self.assertEqual(card["footer"]["text"], preview["footer"]["text"])
+        self.assertEqual(self.public_messages[0]["allowed_mentions"]["parse"], [])
+        await self.click("edit")
+        self.assertEqual(self.reply["components"][0]["component"]["value"], template)
+
+    async def test_private_preview_without_channel_reedit_and_cancel(self):
+        await self.click("preview")
+        self.assertEqual(self.reply["flags"] & 64, 64)
+        self.assertNotIn("send", self.preview_actions)
+        await self.click(self.preview_actions["edit"])
+        await self.submit(self.reply, "Первая версия", private=True)
+        self.assertEqual(self.requests[-1][2]["type"], 7)
+        first_save = self.preview_actions["save"]
+        await self.click(self.preview_actions["edit"])
+        self.assertEqual(self.reply["components"][0]["component"]["value"], "Первая версия")
+        await self.submit(self.reply, "Вторая версия", private=True)
+        self.assertEqual(self.reply["embeds"][0]["description"], "Вторая версия")
+        await self.click(self.preview_actions["close"])
+        self.assertEqual(self.reply["components"], [])
+        await self.click(first_save)
+        self.assertIn("закрыт", self.reply["content"])
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.public_messages)
+
+    async def test_welcome_test_only_sends_the_saved_preview_on_explicit_click_once(self):
+        await self.store.update(42, welcome_channel_id=21, welcome_text="Привет, {name}!")
+        await self.command("welcome", options=[{"name": "test", "type": 1}])
+        self.assertEqual(self.reply["flags"] & 64, 64)
+        self.assertFalse(self.public_messages)
+        card = self.reply["embeds"][0]
+        self.assertEqual(card["description"], "Привет, user10!")
+        send = self.preview_actions["send"]
+        await self.click(send)
+        await self.click(send)
+        self.assertEqual(len(self.public_messages), 1)
+        self.assertEqual(self.public_messages[0]["embeds"], [card])
+        self.assertFalse(self.grants)
+
+    async def test_template_and_destination_changes_invalidate_old_previews(self):
+        await self.store.update(42, welcome_channel_id=21)
+        for change in ({"welcome_channel_id": 20}, {"welcome_text": "Другой текст"}):
+            await self.click("preview")
+            send = self.preview_actions["send"]
+            await self.store.update(42, **change)
+            with self.assertLogs("bot.welcome_editor", level="WARNING") as logs:
+                await self.click(send)
+            self.assertIn("target changed", logs.output[0])
+            self.assertIn("изменился", self.reply["content"])
+        await self.click("edit")
+        form = self.reply
+        await self.store.update(42, welcome_text="Новая версия")
+        await self.submit(form, "Старая версия")
+        with self.assertLogs("bot", level="WARNING"):
+            await self.click(self.preview_actions["save"])
+        self.assertIn("уже изменил", self.reply["content"])
+        self.assertEqual(self.store.get(42).welcome_text, "Новая версия")
+        self.assertFalse(self.public_messages)
+
+    async def test_private_draft_checks_author_and_permissions_again(self):
+        await self.store.update(42, welcome_channel_id=21)
+        await self.click("edit")
+        form = self.reply
+        await self.submit(form, "Не применять", admin=False)
+        self.assertIn("администраторам", self.reply["content"])
+        await self.submit(form, "Не применять", user_id=12)
+        self.assertIn("закрыт", self.reply["content"])
+        await self.submit(form, "Черновик")
+        save = self.preview_actions["save"]
+        await self.click(save, admin=False)
+        self.assertIn("администраторам", self.reply["content"])
+        await self.click(save, user_id=12)
+        self.assertIn("закрыт", self.reply["content"])
+        with self.assertLogs("bot.welcome_editor", level="WARNING"):
+            await self.click(save.removesuffix("save") + "send")
+        self.assertFalse(self.public_messages)
+        self.assertEqual(self.store.get(42).welcome_text, "{user}")
+
+    async def test_blank_or_excessive_draft_can_be_corrected_after_error(self):
+        self.guild.name = "Длинное название сервера"
+        await self.click("edit")
+        await self.submit(self.reply, "   ")
+        self.assertNotIn("save", self.preview_actions)
+        self.assertIn("Введите текст", self.reply["content"])
+        await self.click(self.preview_actions["edit"])
+        await self.submit(self.reply, "{server}" * 200, private=True)
+        self.assertNotIn("save", self.preview_actions)
+        self.assertIn("слишком длинный", self.reply["content"])
+        await self.click(self.preview_actions["edit"])
+        await self.submit(self.reply, "Исправлено", private=True)
+        with (
+            patch("bot.storage.os.replace", side_effect=OSError("disk full")),
+            self.assertLogs("bot", level="ERROR"),
+        ):
+            await self.click(self.preview_actions["save"])
+        self.assertIn("Не удалось", self.reply["content"])
+        self.assertEqual(self.store.get(42).welcome_text, "{user}")
+        await self.click(self.preview_actions["save"])
+        self.assertEqual(self.store.get(42).welcome_text, "Исправлено")
+        self.assertFalse(self.public_messages)
+
+    async def test_expired_preview_cannot_send_and_bad_backup_text_keeps_channel_and_role(self):
+        with self.assertLogs("bot.storage", level="WARNING"):
+            await self.store.load_dump(
+                '{"42":{"welcome_channel_id":21,"autorole_id":51,"welcome_text":null}}'
+            )
+        self.assertEqual(self.store.get(42), GuildConfig(21, 51, False, "{user}"))
+        with patch("bot.welcome_editor.PREVIEW_LIFETIME", 0):
+            await self.click("preview")
+        send = self.preview_actions["send"]
+        await asyncio.sleep(0)
+        await self.click(send)
+        self.assertIn("закрыт", self.reply["content"])
+        self.assertFalse(self.public_messages)
+
+    async def test_longer_newcomer_name_and_literal_placeholders_stay_within_embed_limits(self):
+        await self.store.update(42, welcome_channel_id=21, welcome_text="{name} " * 400)
+        member = self.member(17, 51)
+        member.nick = "Имя с {count} и **текстом**"
+        with self.assertLogs("bot.cogs.greetings", level="WARNING") as logs:
+            await self.cog.on_member_join(member)
+        self.assertIn("Trimming expanded welcome", logs.output[0])
+        text = self.public_messages[0]["embeds"][0]["description"]
+        self.assertIn("{count}", text)
+        self.assertEqual(len(text), 4096)
+        self.assertTrue(text.endswith("…"))
+
     async def test_hourly_check_grants_roles_without_sending_any_messages(self):
         await self.store.update(42, welcome_channel_id=21, autorole_sync_enabled=True)
         with (
@@ -222,6 +414,7 @@ class GreetingsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.requests[-1][2]["data"]["flags"] & 64, 64)
         for action, value in (
             ("channel", 21), ("role", 51), ("scan", None), ("test", None),
+            ("edit", None), ("preview", None),
             ("channel_off", None), ("role_off", None), ("refresh", None),
         ):
             await self.click(action, value, admin=False)
