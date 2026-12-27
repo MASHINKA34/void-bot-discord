@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ logger = logging.getLogger(__name__)
 class GuildConfig:
     welcome_channel_id: int | None = None
     autorole_id: int | None = None
+    # A default role copied from .env is not consent to change existing members.
+    autorole_sync_enabled: bool = False
 
 
 class GuildConfigStore:
@@ -39,13 +42,18 @@ class GuildConfigStore:
         return self._path
 
     def dumps(self) -> str:
-        return json.dumps(self._as_payload(), ensure_ascii=False, indent=2)
+        return json.dumps(self._as_payload(self._cache), ensure_ascii=False, indent=2)
 
-    async def update(self, guild_id: int, **changes: Any) -> GuildConfig:
+    async def update(
+        self, guild_id: int, *, request_id: int | None = None, **changes: Any
+    ) -> GuildConfig:
         async with self._lock:
             config = replace(self.get(guild_id), **changes)
-            self._cache[guild_id] = config
-            await asyncio.to_thread(self._write)
+            logger.info(
+                "Updating guild settings request_id=%s guild=%d changes=%s",
+                request_id, guild_id, changes,
+            )
+            await self._save({**self._cache, guild_id: config}, request_id)
             return config
 
     async def load_dump(self, text: str) -> int:
@@ -58,12 +66,33 @@ class GuildConfigStore:
             raise ValueError("В файле нет ни одной корректной записи")
 
         async with self._lock:
-            self._cache = parsed
-            await asyncio.to_thread(self._write)
+            await self._save(parsed, None)
         return len(parsed)
 
-    def _as_payload(self) -> dict[str, dict[str, Any]]:
-        return {str(gid): asdict(cfg) for gid, cfg in self._cache.items()}
+    async def _save(self, configs: dict[int, GuildConfig], request_id: int | None) -> None:
+        started = time.monotonic()
+        logger.debug(
+            "Writing guild settings request_id=%s path=%s guilds=%d",
+            request_id, self._path, len(configs),
+        )
+        try:
+            await asyncio.to_thread(self._write, configs)
+        except OSError:
+            logger.exception(
+                "Cannot save guild settings request_id=%s path=%s elapsed_ms=%.0f",
+                request_id, self._path, (time.monotonic() - started) * 1000,
+            )
+            raise
+        # A failed disk write must never enable a role scan in memory.
+        self._cache = configs
+        logger.info(
+            "Guild settings saved request_id=%s path=%s guilds=%d elapsed_ms=%.0f",
+            request_id, self._path, len(configs), (time.monotonic() - started) * 1000,
+        )
+
+    @staticmethod
+    def _as_payload(configs: dict[int, GuildConfig]) -> dict[str, dict[str, Any]]:
+        return {str(gid): asdict(cfg) for gid, cfg in configs.items()}
 
     def _read(self) -> dict[int, GuildConfig]:
         if not self._path.is_file():
@@ -88,19 +117,21 @@ class GuildConfigStore:
                 result[int(key)] = GuildConfig(
                     welcome_channel_id=_as_optional_int(value.get("welcome_channel_id")),
                     autorole_id=_as_optional_int(value.get("autorole_id")),
+                    autorole_sync_enabled=value.get("autorole_sync_enabled") is True,
                 )
             except (TypeError, ValueError):
-                logger.warning("Пропущена некорректная запись настроек для %r", key)
+                logger.warning("Пропущена некорректная запись настроек для %r", key, exc_info=True)
         return result
 
-    def _write(self) -> None:
+    def _write(self, configs: dict[int, GuildConfig]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=self._path.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(self._as_payload(), handle, ensure_ascii=False, indent=2)
+                json.dump(self._as_payload(configs), handle, ensure_ascii=False, indent=2)
             os.replace(tmp_name, self._path)
         except BaseException:
+            logger.exception("Guild settings write interrupted path=%s temp=%s", self._path, tmp_name)
             Path(tmp_name).unlink(missing_ok=True)
             raise
 

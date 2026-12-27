@@ -268,7 +268,9 @@ class DiscordTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(post["embeds"]), 3)
             self.assertIn("Памятка", post["embeds"][0].title)
             self.assertEqual(post["embeds"][1].image.url, f"attachment://{post['file'].filename}")
-            self.assertEqual({cmd.name for cmd in bot.slash_commands}, {"start-game", "welcome"})
+            self.assertEqual(
+                {cmd.name for cmd in bot.slash_commands}, {"start-game", "welcome", "admin"}
+            )
             button = post["components"][0][0]
             self.assertEqual(button.custom_id, JOIN_BUTTON_ID)
             guild.get_channel_or_thread.return_value = channel
